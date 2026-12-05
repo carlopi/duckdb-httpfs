@@ -62,6 +62,12 @@ public:
 	}
 	~HFFileHandle() override;
 
+protected:
+	//! HF paths resolve through their own URL scheme; keep the opening probe
+	bool CanDeferMetadataLoad() const override {
+		return false;
+	}
+
 private:
 	ParsedHFUrl parsed_url;
 };

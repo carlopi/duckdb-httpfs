@@ -24,7 +24,7 @@ static void RunCompletedErrorFollowup(const string &client_implementation) {
 
 	HTTPTestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
 	auto &fs = FileSystem::GetFileSystem(*con.context);
-	auto handle = fs.OpenFile(server.HTTPPath(), FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO);
+	auto handle = fs.OpenFile(server.HTTPPath(), HTTPTestHelper::RandomAccessReadFlags());
 	REQUIRE(handle);
 	HTTPTestHelper::RequireQueryOk(con, "COMMIT");
 

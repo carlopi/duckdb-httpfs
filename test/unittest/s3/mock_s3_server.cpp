@@ -137,7 +137,9 @@ static bool ParseRange(const string &range, idx_t object_size, idx_t &start, idx
 	} catch (...) {
 		return false;
 	}
-	return start <= end && end < object_size;
+	// A last-pos at or past the end of the object means the remainder of it (RFC 9110 14.1.2);
+	// only a first-pos past the end is unsatisfiable. httplib clamps the served slice itself.
+	return start <= end && start < object_size;
 }
 
 static bool ConsumeBehavior(atomic<idx_t> &remaining) {
@@ -1232,6 +1234,7 @@ public:
 		idx_t range_end;
 		if (!ParseRange(range, data.size(), range_start, range_end)) {
 			response.status = 416;
+			response.set_header("Content-Range", "bytes */" + std::to_string(data.size()));
 			Record(request, response.status);
 			return;
 		}
@@ -1341,6 +1344,11 @@ public:
 				}
 				response.status = 200;
 				SetObjectHeaders(response, extra->data, string());
+				Record(request, response.status);
+				return httplib::Server::HandlerResponse::Handled;
+			}
+			if (config.metadata.head_status != 0) {
+				response.status = config.metadata.head_status;
 				Record(request, response.status);
 				return httplib::Server::HandlerResponse::Handled;
 			}
@@ -1482,6 +1490,7 @@ public:
 			idx_t range_end;
 			if (!ParseRange(range, data.size(), range_start, range_end)) {
 				response.status = 416;
+				response.set_header("Content-Range", "bytes */" + std::to_string(data.size()));
 				Record(request, response.status);
 				return;
 			}

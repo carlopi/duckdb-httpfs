@@ -75,6 +75,9 @@ struct MockS3AuthConfig {
 };
 
 struct MockS3MetadataConfig {
+	//! Answer every HEAD of the object with this status and no metadata, as a server that rejects
+	//! HEAD (405/501) or a URL presigned for GET only (403) does; zero keeps normal HEAD responses
+	int head_status = 0;
 	string etag = "\"httpfs-refresh-test-etag\"";
 	//! ETag returned by GET; use etag when empty
 	string get_etag;

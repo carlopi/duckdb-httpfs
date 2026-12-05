@@ -94,15 +94,30 @@ HTTPReadOutcome HTTPTestHelper::TryReadHandle(Connection &con, FileHandle &handl
 	return outcome;
 }
 
-HTTPReadOutcome HTTPTestHelper::TryReadRange(Connection &con, const string &path, idx_t offset, idx_t length) {
+FileOpenFlags HTTPTestHelper::RandomAccessReadFlags() {
+	auto flags = FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO;
+	flags.SetRequestSizing(RequestSizing::BY_READER);
+	return flags;
+}
+
+static FileOpenFlags ReadFlags(bool random_access) {
+	if (random_access) {
+		return HTTPTestHelper::RandomAccessReadFlags();
+	}
+	return FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO;
+}
+
+HTTPReadOutcome HTTPTestHelper::TryReadRange(Connection &con, const string &path, idx_t offset, idx_t length,
+                                             bool random_access) {
 	auto &fs = FileSystem::GetFileSystem(*con.context);
-	auto handle = fs.OpenFile(path, FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO);
+	auto handle = fs.OpenFile(path, ReadFlags(random_access));
 	return TryReadHandle(con, *handle, offset, length);
 }
 
-string HTTPTestHelper::ReadRange(Connection &con, const string &path, idx_t offset, idx_t length) {
+string HTTPTestHelper::ReadRange(Connection &con, const string &path, idx_t offset, idx_t length,
+                                 bool random_access) {
 	auto &fs = FileSystem::GetFileSystem(*con.context);
-	auto handle = fs.OpenFile(path, FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO);
+	auto handle = fs.OpenFile(path, ReadFlags(random_access));
 	string buffer(length, '?');
 	handle->Read(QueryContext(*con.context), &buffer[0], length, offset);
 	return buffer;

@@ -1,8 +1,10 @@
 #pragma once
 
+#include "duckdb/common/atomic.hpp"
 #include "duckdb/common/case_insensitive_map.hpp"
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/common/optional.hpp"
+#include "duckdb/common/optional_idx.hpp"
 #include "http/http_state.hpp"
 #include "duckdb/common/pair.hpp"
 #include "duckdb/common/unordered_map.hpp"
@@ -30,6 +32,9 @@ struct HTTPReadConfig {
 	string etag;
 	bool validate_etag = false;
 	bool auto_fallback_to_full_download = false;
+	//! Accept a range response that ends at the object's end (per its Content-Range) before
+	//! the requested end: set for sequential reads of a file whose size is not yet known
+	bool allow_eof_short_read = false;
 };
 
 struct HTTPRequestTarget {
@@ -42,6 +47,8 @@ struct HTTPResultBase {
 	unique_ptr<HTTPResponse> response;
 	//! Range validation failed without a request error, or a previous probe already ruled out ranges.
 	bool range_not_supported = false;
+	//! Bytes a range request delivered into the caller's buffer.
+	idx_t bytes_received = 0;
 };
 
 struct HTTPRequestResult : public HTTPResultBase {
@@ -49,6 +56,15 @@ struct HTTPRequestResult : public HTTPResultBase {
 	CapturedHTTPRequestSnapshot captured;
 	//! Provider-selected path for diagnostics.
 	string display_url;
+};
+
+struct HTTPFileInfoParser {
+	//! Total object size named by a Content-Range header, also present on 416 responses ("bytes */<size>")
+	static optional_idx TryParseContentRange(const HTTPHeaders &headers);
+	static optional_idx TryParseContentLength(const HTTPHeaders &headers);
+
+private:
+	static optional_idx TryParseLength(const string &input);
 };
 
 class RangeRequestNotSupportedException {
@@ -98,6 +114,9 @@ protected:
 	virtual shared_ptr<const HTTPRequestSnapshot> CreateRequestSnapshot(const HTTPFSParams &params) const;
 	virtual HTTPReadConfig BuildReadConfig() const;
 	virtual HTTPObjectVersion ReadObjectVersion(const HTTPHeaders &headers) const;
+	//! Whether opening may skip the metadata request and let the first access provide it.
+	//! Random-access readers declare themselves through their open flags and keep the opening probe.
+	virtual bool CanDeferMetadataLoad() const;
 	//! Discover file metadata, retaining the request outcome if a full download is needed.
 	HTTPRequestResult LoadFileInfo();
 	void InitializeLogger(FileOpener &opener);
@@ -106,6 +125,18 @@ protected:
 	virtual HTTPMetadataCacheEntry GetCacheEntry() const;
 
 private:
+	//! Fast check for readers: whether the handle still awaits its deferred metadata load
+	bool MetadataLoadDeferred() const {
+		return metadata_deferred.load();
+	}
+	//! Load the metadata of a handle whose load was deferred at open. A sequential consumer
+	//! asking for the size is about to read the whole object, so one full GET provides both
+	//! the metadata and the bytes; without the full-download fallback, probe as at open.
+	void LoadDeferredMetadata();
+	//! Finalize the read configuration of a deferred handle if no request has done so yet
+	void EnsureReadConfigFinalized();
+	//! Install metadata a read response provided, unless another request initialized the handle first
+	void InstallDeferredMetadata(HTTPMetadataCacheEntry cache_entry);
 	void FinalizeReadConfig();
 	bool TryLoadFileInfoWithoutRequest();
 	HTTPRequestResult RequestFileInfo(HTTPFileSystem &file_system, timestamp_t &request_time,
@@ -119,6 +150,14 @@ private:
 	                       bool &should_write_cache);
 	void InitializeFileInfo(HTTPFileSystem &file_system, optional_ptr<HTTPMetadataCache> cache,
 	                        bool should_write_cache);
+
+	//! Serializes the deferred metadata load; the open-time stores below are read only under it
+	annotated_mutex deferred_init_lock;
+	//! Set at open when the metadata request is deferred to the first access; cleared under deferred_init_lock
+	atomic<bool> metadata_deferred {false};
+	//! Metadata cache selected at open, consulted when the deferred load runs
+	optional_ptr<HTTPMetadataCache> deferred_metadata_cache;
+	bool deferred_should_write_cache = false;
 
 	mutable annotated_mutex cache_policy_lock;
 	//! Freshness deadline (exclusive) derived from HTTP caching headers (Cache-Control/Expires).
@@ -227,6 +266,11 @@ protected:
 	                                                optional_ptr<FileOpener> opener);
 
 	//! Internal read helpers.
+	//! Serve a read on a handle whose metadata load was deferred: the range GET itself provides
+	//! the metadata. Returns false when the handle was initialized without serving the read
+	//! (raced initialization or full-download fallback); the caller then reads the regular way.
+	bool TryDeferredReadInitialization(HTTPFileHandle &handle, data_ptr_t buffer, idx_t nr_bytes, idx_t location,
+	                                   bool allow_eof_short_read, idx_t &bytes_read);
 	bool TryRangeRequest(FileHandle &handle, const string &url, const HTTPHeaders &header_map,
 	                     const HTTPReadConfig &read_config, idx_t file_offset, data_ptr_t buffer_out,
 	                     idx_t buffer_out_len);

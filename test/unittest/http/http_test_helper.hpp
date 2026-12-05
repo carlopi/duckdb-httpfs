@@ -24,9 +24,14 @@ struct HTTPTestHelper {
 	                                int status, const string &range = string());
 	static idx_t CountRangeRequests(const vector<MockS3RequestObservation> &observations, int status);
 
+	//! Read flags of a random-access reader, which keeps the opening metadata probe
+	static FileOpenFlags RandomAccessReadFlags();
+
 	static HTTPReadOutcome TryReadHandle(Connection &con, FileHandle &handle, idx_t offset, idx_t length);
-	static HTTPReadOutcome TryReadRange(Connection &con, const string &path, idx_t offset, idx_t length);
-	static string ReadRange(Connection &con, const string &path, idx_t offset, idx_t length);
+	static HTTPReadOutcome TryReadRange(Connection &con, const string &path, idx_t offset, idx_t length,
+	                                    bool random_access = false);
+	static string ReadRange(Connection &con, const string &path, idx_t offset, idx_t length,
+	                        bool random_access = false);
 	static string ReadSequential(Connection &con, FileHandle &handle, idx_t length);
 	static string CreateObjectData(idx_t length);
 };

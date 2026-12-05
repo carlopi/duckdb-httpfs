@@ -124,7 +124,7 @@ static void RunPersistentShortRead(bool metadata_probe) {
 	HTTPTestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
 	ErrorData error;
 	try {
-		HTTPTestHelper::ReadRange(con, server.HTTPPath(), READ_OFFSET, READ_LENGTH);
+		HTTPTestHelper::ReadRange(con, server.HTTPPath(), READ_OFFSET, READ_LENGTH, metadata_probe);
 	} catch (std::exception &ex) {
 		error = ErrorData(ex);
 	}
@@ -215,7 +215,7 @@ static void RunSuccessfulShortResponse(const string &scheme) {
 		if (scheme == "s3") {
 			path += "?s3_secret_access_key=private-parameter";
 		}
-		outcome = HTTPTestHelper::TryReadRange(con, path, READ_OFFSET, READ_LENGTH);
+		outcome = HTTPTestHelper::TryReadRange(con, path, READ_OFFSET, READ_LENGTH, true);
 	}
 	HTTPTestHelper::RequireQueryOk(con, "ROLLBACK");
 	auto observations = server.Observations();
@@ -366,7 +366,7 @@ TEST_CASE("HTTP HEAD failures use the HTTP formatter without probing", "[httpfs]
 	auto &fs = FileSystem::GetFileSystem(*con.context);
 	auto expected_error = "HTTP HEAD error on '" + server.HTTPPath() + "'";
 	expected_error += status == 700 ? ": no HTTP response" : " (HTTP 503";
-	REQUIRE_THROWS_MATCHES(fs.OpenFile(server.HTTPPath(), FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO),
+	REQUIRE_THROWS_MATCHES(fs.OpenFile(server.HTTPPath(), HTTPTestHelper::RandomAccessReadFlags()),
 	                       std::exception, ExceptionMatches(ExceptionType::HTTP, Catch::Contains(expected_error)));
 	con.Rollback();
 	const auto observations = server.Observations();
@@ -553,7 +553,7 @@ TEST_CASE("HTTP metadata probes only follow eligible HEAD responses", "[httpfs][
 	unique_ptr<FileHandle> handle;
 	try {
 		handle =
-		    fs.OpenFile("http://127.0.0.1:1/metadata", FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO);
+		    fs.OpenFile("http://127.0.0.1:1/metadata", HTTPTestHelper::RandomAccessReadFlags());
 	} catch (const std::exception &ex) {
 		error = ErrorData(ex);
 	}
@@ -703,7 +703,7 @@ TEST_CASE("HTTP GET request errors take precedence over precondition failures", 
 	HTTPTestHelper::RequireQueryOk(con, "SET force_download_threshold=0");
 	HTTPTestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
 	auto &fs = FileSystem::GetFileSystem(*con.context);
-	auto handle = fs.OpenFile(server.HTTPPath(), FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO);
+	auto handle = fs.OpenFile(server.HTTPPath(), HTTPTestHelper::RandomAccessReadFlags());
 	auto &hfh = handle->Cast<HTTPFileHandle>();
 	REQUIRE(hfh.GetReadConfig().condition.type == HTTPReadConditionType::ETAG);
 	auto read = [&]() {
@@ -771,7 +771,7 @@ TEST_CASE("HTTP cached downloads retain an existing handle's ETag condition", "[
 		HTTPTestHelper::Configure(db, con, 0, client);
 		HTTPTestHelper::RequireQueryOk(con, "BEGIN");
 		auto &fs = FileSystem::GetFileSystem(*con.context);
-		const auto flags = FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO;
+		const auto flags = HTTPTestHelper::RandomAccessReadFlags();
 		auto new_handle = fs.OpenFile(server.HTTPPath(), flags);
 		OpenFileInfo info(server.HTTPPath());
 		info.extended_info = make_shared_ptr<ExtendedOpenFileInfo>();
@@ -808,7 +808,7 @@ TEST_CASE("HTTP cached downloads accept absent GET ETags", "[httpfs][full-downlo
 			HTTPTestHelper::RequireQueryOk(con, "SET force_download_threshold=1024");
 			HTTPTestHelper::RequireQueryOk(con, "BEGIN");
 			auto &fs = FileSystem::GetFileSystem(*con.context);
-			auto handle = fs.OpenFile(server.HTTPPath(), FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO);
+			auto handle = fs.OpenFile(server.HTTPPath(), HTTPTestHelper::RandomAccessReadFlags());
 			auto &hfh = handle->Cast<HTTPFileHandle>();
 			REQUIRE(hfh.etag == "W/\"same\"");
 			REQUIRE(hfh.GetReadConfig().condition.type == HTTPReadConditionType::NONE);
@@ -887,7 +887,7 @@ TEST_CASE("HTTP full-download fallback rejects HEAD and GET length mismatches", 
 	HTTPTestHelper::RequireQueryOk(con, "SET enable_http_metadata_cache=true");
 
 	HTTPTestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
-	auto initial_outcome = HTTPTestHelper::TryReadRange(con, server.HTTPPath(), 0, 1);
+	auto initial_outcome = HTTPTestHelper::TryReadRange(con, server.HTTPPath(), 0, 1, true);
 	auto observations = server.Observations();
 	INFO(MockS3DescribeObservations(observations));
 	INFO(initial_outcome.error);

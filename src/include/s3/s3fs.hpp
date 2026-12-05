@@ -73,6 +73,10 @@ protected:
 	shared_ptr<const HTTPRequestSnapshot> CreateRequestSnapshot(const HTTPFSParams &params) const override;
 	HTTPReadConfig BuildReadConfig() const override;
 	HTTPObjectVersion ReadObjectVersion(const HTTPHeaders &headers) const override;
+	//! S3 keeps the opening HEAD: region resolution, version pinning and the metadata cache rely on it
+	bool CanDeferMetadataLoad() const override {
+		return false;
+	}
 	void InitializeFromCacheEntry(const HTTPMetadataCacheEntry &cache_entry) override;
 	HTTPMetadataCacheEntry GetCacheEntry() const override;
 

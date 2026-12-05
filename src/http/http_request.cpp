@@ -111,10 +111,12 @@ unique_ptr<HTTPResponse> HTTPFileSystem::RunGetRequest(HTTPFileHandle &hfh, cons
 struct HTTPRangeRequestContext {
 public:
 	HTTPRangeRequestContext(HTTPFileHandle &handle_p, string display_url_p, string range_expression_p,
-	                        data_ptr_t buffer_out_p, idx_t buffer_out_len_p, RangeRequestState::Guard range_request_p,
+	                        idx_t file_offset_p, bool allow_eof_short_read_p, data_ptr_t buffer_out_p,
+	                        idx_t buffer_out_len_p, RangeRequestState::Guard range_request_p,
 	                        std::function<void(const HTTPResponse &)> validate_response_p)
 	    : handle(handle_p), display_url(std::move(display_url_p)), range_expression(std::move(range_expression_p)),
-	      buffer_out(buffer_out_p), buffer_out_len(buffer_out_len_p), range_request(std::move(range_request_p)),
+	      file_offset(file_offset_p), allow_eof_short_read(allow_eof_short_read_p), buffer_out(buffer_out_p),
+	      buffer_out_len(buffer_out_len_p), range_request(std::move(range_request_p)),
 	      validate_response(std::move(validate_response_p)) {
 	}
 
@@ -126,6 +128,9 @@ public:
 
 		out_offset = 0;
 		validate_response(response);
+		if (response.status == HTTPStatusCode::PartialContent_206) {
+			content_range_total = HTTPFileInfoParser::TryParseContentRange(response.headers);
+		}
 		if (!ValidateContentLength(response)) {
 			return false;
 		}
@@ -160,6 +165,7 @@ public:
 			return result;
 		}
 		ValidateReadLength(response);
+		result.bytes_received = out_offset;
 		if (IsSuccessfulResponse(response)) {
 			range_request.MarkSupported();
 			RecordNetworkSample(request);
@@ -168,13 +174,26 @@ public:
 	}
 
 private:
+	//! Bytes a complete response delivers: the requested length, clamped to the object's end
+	//! (named by Content-Range) when the caller reads sequentially past a yet-unknown size
+	idx_t ExpectedBytes() const {
+		if (allow_eof_short_read && content_range_total.IsValid()) {
+			const auto total = content_range_total.GetIndex();
+			if (total <= file_offset) {
+				return 0;
+			}
+			return MinValue<idx_t>(buffer_out_len, total - file_offset);
+		}
+		return buffer_out_len;
+	}
+
 	bool ValidateContentLength(const HTTPResponse &response) {
 		if (!response.HasHeader("Content-Length")) {
 			return true;
 		}
 		try {
 			auto content_length = NumericCast<idx_t>(stoull(response.GetHeaderValue("Content-Length")));
-			if (content_length == buffer_out_len) {
+			if (content_length == ExpectedBytes()) {
 				return true;
 			}
 			range_request_not_supported = true;
@@ -188,11 +207,11 @@ private:
 
 	void ValidateReadLength(const unique_ptr<HTTPResponse> &response) const {
 		if (!response || response->HasRequestError() || !response->Success() || !buffer_out ||
-		    out_offset == buffer_out_len) {
+		    out_offset == ExpectedBytes()) {
 			return;
 		}
 		throw IOException("Short read for HTTP GET to '%s': requested range %s (%llu bytes), but received %llu bytes",
-		                  display_url, range_expression, static_cast<uint64_t>(buffer_out_len),
+		                  display_url, range_expression, static_cast<uint64_t>(ExpectedBytes()),
 		                  static_cast<uint64_t>(out_offset));
 	}
 
@@ -214,11 +233,14 @@ private:
 	HTTPFileHandle &handle;
 	const string display_url;
 	const string range_expression;
+	const idx_t file_offset;
+	const bool allow_eof_short_read;
 	data_ptr_t buffer_out;
 	const idx_t buffer_out_len;
 	RangeRequestState::Guard range_request;
 	std::function<void(const HTTPResponse &)> validate_response;
 	idx_t out_offset = 0;
+	optional_idx content_range_total;
 	bool range_request_not_supported = false;
 };
 
@@ -241,7 +263,8 @@ HTTPResultBase HTTPFileSystem::RunGetRangeRequest(HTTPFileHandle &hfh, const HTT
 	}
 
 	const auto request_time = Timestamp::GetCurrentTimestamp();
-	HTTPRangeRequestContext context(hfh, target.display_url, range_expr, buffer_out, buffer_out_len,
+	HTTPRangeRequestContext context(hfh, target.display_url, range_expr, file_offset,
+	                                read_config.allow_eof_short_read, buffer_out, buffer_out_len,
 	                                std::move(range_request), [&](const HTTPResponse &response) {
 		                                ValidateResponseVersion(hfh, target, read_config, response);
 		                                hfh.ApplyCachePolicy(response, request_time, Timestamp::GetCurrentTimestamp());

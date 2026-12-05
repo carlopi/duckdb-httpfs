@@ -65,6 +65,13 @@ CREATE SECRET positional_read_s3 (
 	                                       server.Endpoint()));
 }
 
+//! Read flags of a random-access reader, which keeps the opening metadata probe
+static FileOpenFlags RandomAccessReadFlags() {
+	auto flags = FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO;
+	flags.SetRequestSizing(RequestSizing::BY_READER);
+	return flags;
+}
+
 struct ReadOutcome {
 	bool failed = false;
 	bool internal_error = false;
@@ -174,8 +181,12 @@ static void RunConcurrentPositionalRead(const string &client_implementation, boo
 		if (s3) {
 			REQUIRE(observation.version_id == "version-concurrent");
 			REQUIRE(observation.if_match.empty());
-		} else {
+		} else if (parallel_access) {
 			REQUIRE(observation.if_match == "\"httpfs-refresh-test-etag\"");
+			REQUIRE(observation.version_id.empty());
+		} else {
+			// First-contact reads of a deferred generic handle carry no condition yet
+			REQUIRE(observation.if_match.empty());
 			REQUIRE(observation.version_id.empty());
 		}
 	}
@@ -222,7 +233,7 @@ static void RunETagConditionCase(const string &etag, const string &expected_if_m
 	RequireQueryOk(con, "BEGIN TRANSACTION");
 
 	auto &fs = FileSystem::GetFileSystem(*con.context);
-	auto handle = fs.OpenFile(server.HTTPPath(), FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO);
+	auto handle = fs.OpenFile(server.HTTPPath(), RandomAccessReadFlags());
 	auto outcome = TryReadHandle(con, *handle, 2, 5);
 	INFO(outcome.error);
 	REQUIRE_FALSE(outcome.failed);
@@ -291,7 +302,7 @@ CREATE SECRET positional_read_headers (
 	RequireQueryOk(con, "BEGIN TRANSACTION");
 
 	auto &fs = FileSystem::GetFileSystem(*con.context);
-	auto handle = fs.OpenFile(server.HTTPPath(), FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO);
+	auto handle = fs.OpenFile(server.HTTPPath(), RandomAccessReadFlags());
 	auto outcome = TryReadHandle(con, *handle, 2, 5);
 	INFO(outcome.error);
 	CHECK_FALSE(outcome.failed);
@@ -316,7 +327,7 @@ static void RunPreconditionFailure(const string &client_implementation) {
 	RequireQueryOk(con, "BEGIN TRANSACTION");
 
 	auto &fs = FileSystem::GetFileSystem(*con.context);
-	auto handle = fs.OpenFile(server.HTTPPath(), FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO);
+	auto handle = fs.OpenFile(server.HTTPPath(), RandomAccessReadFlags());
 	handle->Seek(9);
 	auto outcome = TryReadHandle(con, *handle, 2, 5);
 	INFO(outcome.error);
@@ -417,7 +428,7 @@ static void RunConditionalFullDownload(const string &client_implementation) {
 	RequireQueryOk(con, "BEGIN TRANSACTION");
 
 	auto &fs = FileSystem::GetFileSystem(*con.context);
-	auto handle = fs.OpenFile(server.HTTPPath(), FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO);
+	auto handle = fs.OpenFile(server.HTTPPath(), RandomAccessReadFlags());
 	handle->Seek(11);
 	auto outcome = TryReadHandle(con, *handle, 2, 5);
 	INFO(outcome.error);
@@ -455,8 +466,7 @@ static void RunConditionSurvivesRetry(const string &client_implementation, bool 
 	RequireQueryOk(con, "BEGIN TRANSACTION");
 
 	auto &fs = FileSystem::GetFileSystem(*con.context);
-	auto handle = fs.OpenFile(s3 ? server.S3Path() : server.HTTPPath(),
-	                          FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO);
+	auto handle = fs.OpenFile(s3 ? server.S3Path() : server.HTTPPath(), RandomAccessReadFlags());
 	auto outcome = TryReadHandle(con, *handle, 2, 5);
 	INFO(outcome.error);
 	REQUIRE_FALSE(outcome.failed);
@@ -691,8 +701,7 @@ TEST_CASE("Provider version metadata stays out of generic HTTP reads", "[httpfs]
 			RequireQueryOk(con, "BEGIN");
 			auto &fs = FileSystem::GetFileSystem(*con.context);
 			for (idx_t i = 0; i < 2; i++) {
-				auto http =
-				    fs.OpenFile(server.HTTPPath(), FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO);
+				auto http = fs.OpenFile(server.HTTPPath(), RandomAccessReadFlags());
 				REQUIRE_FALSE(http->Cast<HTTPFileHandle>().GetObjectVersion().IsSet());
 				auto s3 = fs.OpenFile(server.S3Path(), FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO);
 				auto &version = s3->Cast<HTTPFileHandle>().GetObjectVersion();

@@ -16,13 +16,13 @@ TEST_CASE("HTTP cache policy preserves repeated response headers", "[httpfs][cac
 		HTTPTestHelper::Configure(db, con, 0, client);
 		HTTPTestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
 		auto &fs = FileSystem::GetFileSystem(*con.context);
-		auto handle = fs.OpenFile(server.HTTPPath(), FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO);
+		auto handle = fs.OpenFile(server.HTTPPath(), HTTPTestHelper::RandomAccessReadFlags());
 		auto deadline = handle->Cast<HTTPFileHandle>().GetCacheValidUntil();
 		REQUIRE(deadline);
 		REQUIRE(*deadline == timestamp_t::ninfinity());
 		REQUIRE_FALSE(handle->Cast<HTTPFileHandle>().CanReuseCachedData());
 		handle.reset();
-		handle = fs.OpenFile(server.HTTPPath(), FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO);
+		handle = fs.OpenFile(server.HTTPPath(), HTTPTestHelper::RandomAccessReadFlags());
 		REQUIRE(HTTPTestHelper::CountRequests(server.Observations(), "HEAD", 200) == 2);
 		handle.reset();
 		HTTPTestHelper::RequireQueryOk(con, "ROLLBACK");
@@ -96,13 +96,13 @@ TEST_CASE("HTTP cache validation follows file options and session settings", "[h
 		invalid_option = true;
 	}
 	if (invalid_option) {
-		REQUIRE_THROWS_WITH(fs.OpenFile(file, FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO),
+		REQUIRE_THROWS_WITH(fs.OpenFile(file, HTTPTestHelper::RandomAccessReadFlags()),
 		                    Catch::Contains("validate_external_file_cache") && Catch::Contains("expected a BOOLEAN"));
 		REQUIRE(server.Observations().empty());
 		HTTPTestHelper::RequireQueryOk(con, "ROLLBACK");
 		return;
 	}
-	auto handle = fs.OpenFile(file, FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO);
+	auto handle = fs.OpenFile(file, HTTPTestHelper::RandomAccessReadFlags());
 	REQUIRE(handle->Cast<HTTPFileHandle>().CanReuseCachedData() == can_reuse);
 	handle.reset();
 	HTTPTestHelper::RequireQueryOk(con, "ROLLBACK");

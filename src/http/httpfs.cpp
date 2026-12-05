@@ -443,6 +443,74 @@ bool HTTPFileSystem::TryRangeRequest(FileHandle &handle, const string &url, cons
 	                  result.display_url);
 }
 
+bool HTTPFileSystem::TryDeferredReadInitialization(HTTPFileHandle &hfh, data_ptr_t buffer, idx_t nr_bytes,
+                                                   idx_t location, bool allow_eof_short_read, idx_t &bytes_read) {
+	{
+		annotated_lock_guard<annotated_mutex> guard(hfh.deferred_init_lock);
+		if (hfh.initialized || !hfh.MetadataLoadDeferred()) {
+			hfh.metadata_deferred = false;
+			return false;
+		}
+	}
+	// The request runs outside the lock so first reads do not serialize; the first finisher
+	// installs the metadata
+	auto read_config = hfh.BuildReadConfig();
+	read_config.allow_eof_short_read = allow_eof_short_read;
+	const auto request_time = Timestamp::GetCurrentTimestamp();
+	auto result = GetRangeRequest(hfh, hfh.path, {}, read_config, location, buffer, nr_bytes);
+	const auto response_time = Timestamp::GetCurrentTimestamp();
+	if (result.range_not_supported) {
+		if (!read_config.auto_fallback_to_full_download) {
+			ThrowRequestError(result, RequestType::GET_REQUEST);
+		}
+		if (hfh.logger) {
+			DUCKDB_LOG_WARNING(hfh.logger,
+			                   "Falling back to full file download for file '%s': the server does not support HTTP "
+			                   "range requests. Performance and memory usage are potentially degraded.",
+			                   hfh.path);
+		}
+		hfh.EnsureReadConfigFinalized();
+		bool should_write_cache = false;
+		auto cached_file = FullDownload(hfh, hfh.GetReadConfig(), should_write_cache);
+		{
+			annotated_lock_guard<annotated_mutex> guard(hfh.deferred_init_lock);
+			if (cached_file) {
+				hfh.length = cached_file->GetSize();
+			}
+			hfh.metadata_deferred = false;
+		}
+		return false;
+	}
+	auto &response = result.response;
+	if (!response) {
+		throw IOException("Unknown error for HTTP %s to '%s'", EnumUtil::ToString(RequestType::GET_REQUEST),
+		                  result.display_url);
+	}
+	if (response->HasRequestError()) {
+		ThrowRequestError(result, RequestType::GET_REQUEST);
+	}
+	ThrowIfReadConditionFailed(hfh, read_config, result);
+	if (allow_eof_short_read && response->status == HTTPStatusCode::RangeNotSatisfiable_416) {
+		// Reading at or past the end of the object: the 416's Content-Range names the size
+		auto total = HTTPFileInfoParser::TryParseContentRange(response->headers);
+		if (total.IsValid() && location >= total.GetIndex()) {
+			auto cache_entry = hfh.GetCacheEntry();
+			cache_entry.length = total.GetIndex();
+			hfh.InstallDeferredMetadata(std::move(cache_entry));
+			bytes_read = 0;
+			return true;
+		}
+	}
+	if (response->Success() || response->status == HTTPStatusCode::PartialContent_206 ||
+	    response->status == HTTPStatusCode::Accepted_202) {
+		hfh.InstallDeferredMetadata(hfh.ReadFileInfo(*response, request_time, response_time));
+		bytes_read = result.bytes_received;
+		DUCKDB_LOG_FILE_SYSTEM_READ(hfh, NumericCast<int64_t>(bytes_read), location);
+		return true;
+	}
+	ThrowRequestError(result, RequestType::GET_REQUEST);
+}
+
 bool HTTPFileSystem::ReadAt(FileHandle &handle, data_ptr_t buffer, idx_t read_size, idx_t location,
                             const HTTPReadConfig &read_config) {
 	auto &hfh = handle.Cast<HTTPFileHandle>();
@@ -516,6 +584,12 @@ void HTTPFileSystem::Read(FileHandle &handle, void *buffer, int64_t nr_bytes, id
 	if (read_size == 0) {
 		return;
 	}
+	if (hfh.MetadataLoadDeferred()) {
+		idx_t bytes_read;
+		if (TryDeferredReadInitialization(hfh, data_ptr_cast(buffer), read_size, location, false, bytes_read)) {
+			return;
+		}
+	}
 	auto read_config = hfh.GetReadConfig();
 	ReadAtWithFallback(handle, data_ptr_cast(buffer), read_size, location, read_config);
 }
@@ -524,7 +598,18 @@ int64_t HTTPFileSystem::Read(FileHandle &handle, void *buffer, int64_t nr_bytes)
 	auto &hfh = handle.Cast<HTTPFileHandle>();
 	auto read_size = NumericCast<idx_t>(nr_bytes);
 	annotated_lock_guard<annotated_mutex> guard(hfh.cursor_mutex);
-	if (read_size == 0 || hfh.file_offset >= hfh.length) {
+	if (read_size == 0) {
+		return 0;
+	}
+	if (hfh.MetadataLoadDeferred()) {
+		// The first read of a deferred handle learns the file size from its own GET
+		idx_t bytes_read;
+		if (TryDeferredReadInitialization(hfh, data_ptr_cast(buffer), read_size, hfh.file_offset, true, bytes_read)) {
+			hfh.file_offset += bytes_read;
+			return NumericCast<int64_t>(bytes_read);
+		}
+	}
+	if (hfh.file_offset >= hfh.length) {
 		return 0;
 	}
 	read_size = MinValue<idx_t>(hfh.length - hfh.file_offset, read_size);
@@ -556,26 +641,31 @@ void HTTPFileSystem::FileSync(FileHandle &handle) {
 
 int64_t HTTPFileSystem::GetFileSize(FileHandle &handle) {
 	auto &sfh = handle.Cast<HTTPFileHandle>();
+	sfh.LoadDeferredMetadata();
 	return NumericCast<int64_t>(sfh.length);
 }
 
 timestamp_t HTTPFileSystem::GetLastModifiedTime(FileHandle &handle) {
 	auto &sfh = handle.Cast<HTTPFileHandle>();
+	sfh.LoadDeferredMetadata();
 	return sfh.last_modified;
 }
 
 string HTTPFileSystem::GetVersionTag(FileHandle &handle) {
 	auto &sfh = handle.Cast<HTTPFileHandle>();
+	sfh.LoadDeferredMetadata();
 	return sfh.etag;
 }
 
 optional<timestamp_t> HTTPFileSystem::GetCacheValidUntil(FileHandle &handle) {
 	auto &sfh = handle.Cast<HTTPFileHandle>();
+	sfh.LoadDeferredMetadata();
 	return sfh.GetCacheValidUntil();
 }
 
 FileMetadata HTTPFileSystem::Stats(FileHandle &handle) {
 	auto &sfh = handle.Cast<HTTPFileHandle>();
+	sfh.LoadDeferredMetadata();
 	FileMetadata metadata;
 	metadata.file_size = NumericCast<int64_t>(sfh.length);
 	metadata.last_modification_time = sfh.last_modified;
@@ -587,9 +677,10 @@ FileMetadata HTTPFileSystem::Stats(FileHandle &handle) {
 
 bool HTTPFileSystem::FileExists(const string &filename, optional_ptr<FileOpener> opener) {
 	try {
-		auto handle = OpenFile(filename, FileFlags::FILE_FLAGS_READ, opener);
-		(void)handle; // suppress warning
-		return true;
+		// NULL_IF_NOT_EXISTS resolves existence at open, keeping the probe instead of a deferred read
+		auto handle =
+		    OpenFile(filename, FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_NULL_IF_NOT_EXISTS, opener);
+		return handle != nullptr;
 	} catch (...) {
 		return false;
 	};
@@ -954,40 +1045,36 @@ bool HTTPFileHandle::CanReuseCachedData() const {
 	return !cache_valid_until || Timestamp::GetCurrentTimestamp() < *cache_valid_until;
 }
 
-struct HTTPFileInfoParser {
-public:
-	static optional_idx TryParseContentRange(const HTTPHeaders &headers) {
-		if (!headers.HasHeader("Content-Range")) {
-			return {};
-		}
-		auto content_range = headers.GetHeaderValue("Content-Range");
-		auto range_find = content_range.find('/');
-		if (range_find == string::npos || content_range.size() < range_find + 1) {
-			return {};
-		}
-		auto range_length = content_range.substr(range_find + 1);
-		if (range_length == "*") {
-			return {};
-		}
-		return TryParseLength(range_length);
+optional_idx HTTPFileInfoParser::TryParseContentRange(const HTTPHeaders &headers) {
+	if (!headers.HasHeader("Content-Range")) {
+		return {};
 	}
+	auto content_range = headers.GetHeaderValue("Content-Range");
+	auto range_find = content_range.find('/');
+	if (range_find == string::npos || content_range.size() < range_find + 1) {
+		return {};
+	}
+	auto range_length = content_range.substr(range_find + 1);
+	if (range_length == "*") {
+		return {};
+	}
+	return TryParseLength(range_length);
+}
 
-	static optional_idx TryParseContentLength(const HTTPHeaders &headers) {
-		if (!headers.HasHeader("Content-Length")) {
-			return {};
-		}
-		return TryParseLength(headers.GetHeaderValue("Content-Length"));
+optional_idx HTTPFileInfoParser::TryParseContentLength(const HTTPHeaders &headers) {
+	if (!headers.HasHeader("Content-Length")) {
+		return {};
 	}
+	return TryParseLength(headers.GetHeaderValue("Content-Length"));
+}
 
-private:
-	static optional_idx TryParseLength(const string &input) {
-		try {
-			return NumericCast<idx_t>(std::stoull(input));
-		} catch (...) {
-			return {};
-		}
+optional_idx HTTPFileInfoParser::TryParseLength(const string &input) {
+	try {
+		return NumericCast<idx_t>(std::stoull(input));
+	} catch (...) {
+		return {};
 	}
-};
+}
 
 bool HTTPFileHandle::TryLoadFileInfoWithoutRequest() {
 	D_ASSERT(file_state);
@@ -1256,7 +1343,9 @@ void HTTPFileHandle::InitializeFileInfo(HTTPFileSystem &hfs, optional_ptr<HTTPMe
 	if (file_not_found) {
 		return;
 	}
-	FinalizeReadConfig();
+	if (!read_config_initialized) {
+		FinalizeReadConfig();
+	}
 
 	if (flags.OpenForReading()) {
 		auto request_snapshot = request_session->Capture().snapshot;
@@ -1284,12 +1373,83 @@ void HTTPFileHandle::InitializeFileInfo(HTTPFileSystem &hfs, optional_ptr<HTTPMe
 	}
 }
 
+bool HTTPFileHandle::CanDeferMetadataLoad() const {
+	if (!flags.OpenForReading() || flags.OpenForWriting()) {
+		return false;
+	}
+	//! Openers that resolve existence at open, and random-access readers, keep the opening probe
+	if (flags.ReturnNullIfNotExists() || flags.RequireParallelAccess()) {
+		return false;
+	}
+	return flags.GetRequestSizing() == RequestSizing::BY_CACHE;
+}
+
+void HTTPFileHandle::EnsureReadConfigFinalized() {
+	annotated_lock_guard<annotated_mutex> guard(deferred_init_lock);
+	if (!read_config_initialized) {
+		FinalizeReadConfig();
+	}
+}
+
+void HTTPFileHandle::InstallDeferredMetadata(HTTPMetadataCacheEntry cache_entry) {
+	annotated_lock_guard<annotated_mutex> guard(deferred_init_lock);
+	if (!initialized) {
+		InitializeFromCacheEntry(cache_entry);
+		if (!read_config_initialized) {
+			FinalizeReadConfig();
+		}
+		if (deferred_should_write_cache && deferred_metadata_cache &&
+		    (deferred_metadata_cache->OverridesResponseCachePolicy() || CanReuseCachedData())) {
+			deferred_metadata_cache->Insert(path, GetCacheEntry());
+		}
+	}
+	metadata_deferred = false;
+}
+
+void HTTPFileHandle::LoadDeferredMetadata() {
+	if (!MetadataLoadDeferred()) {
+		return;
+	}
+	annotated_lock_guard<annotated_mutex> guard(deferred_init_lock);
+	if (!MetadataLoadDeferred()) {
+		return;
+	}
+	if (initialized) {
+		metadata_deferred = false;
+		return;
+	}
+	auto &hfs = file_system.Cast<HTTPFileSystem>();
+	auto request_snapshot = request_session->Capture().snapshot;
+	if (!auto_fallback_to_full_file_download || !request_snapshot->Params().auto_fallback_to_full_download) {
+		InitializeFileInfo(hfs, deferred_metadata_cache, deferred_should_write_cache);
+		metadata_deferred = false;
+		return;
+	}
+	// A sequential consumer asking for the size is about to read the object: one GET provides
+	// both the metadata and the bytes it will read
+	if (!read_config_initialized) {
+		FinalizeReadConfig();
+	}
+	bool should_write_cache = false;
+	auto cached_file = hfs.FullDownload(*this, GetReadConfig(), should_write_cache);
+	if (cached_file) {
+		length = cached_file->GetSize();
+	}
+	metadata_deferred = false;
+}
+
 void HTTPFileHandle::Initialize(const OpenFileInfo &file, optional_ptr<FileOpener> opener) {
 	auto &hfs = file_system.Cast<HTTPFileSystem>();
 	InitializeRequestState(file, opener);
 	auto current_cache = TryGetMetadataCache(opener, hfs);
 	bool should_write_cache = false;
 	if (TryInitializeRead(hfs, current_cache, should_write_cache)) {
+		return;
+	}
+	if (!initialized && CanDeferMetadataLoad()) {
+		deferred_metadata_cache = current_cache;
+		deferred_should_write_cache = should_write_cache;
+		metadata_deferred = true;
 		return;
 	}
 	InitializeFileInfo(hfs, current_cache, should_write_cache);
